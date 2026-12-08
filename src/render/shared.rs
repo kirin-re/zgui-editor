@@ -1017,7 +1017,7 @@ impl EditorShared {
     pub fn paint(&mut self, painter: &mut ScenePainter<'_>) {
         static PERF: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var_os("ZGUI_EDITOR_PERF").is_some());
-        let started = PERF.then(std::time::Instant::now);
+        let started = PERF.then(web_time::Instant::now);
         self.shaping.tick();
         let size = painter.size();
         let width = size.width.0;

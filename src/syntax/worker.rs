@@ -57,12 +57,25 @@ pub enum FromWorker {
 
 /// Starts the worker; the returned sender is the whole interface. The thread exits when the
 /// sender is dropped.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn spawn(frames: flume::Sender<FromWorker>) -> flume::Sender<ToWorker> {
     let (sender, inbox) = flume::unbounded::<ToWorker>();
     std::thread::Builder::new()
         .name("zgui-editor-syntax".to_string())
         .spawn(move || Worker::new(frames).run(inbox))
         .expect("a thread can be spawned");
+    sender
+}
+
+/// Starts the worker; the returned sender is the whole interface. The worker stops when the
+/// sender is dropped.
+///
+/// A browser has one thread, so the worker is a task on it: it parses between frames, and a
+/// large file delays the frame that follows a keystroke.
+#[cfg(target_arch = "wasm32")]
+pub fn spawn(frames: flume::Sender<FromWorker>) -> flume::Sender<ToWorker> {
+    let (sender, inbox) = flume::unbounded::<ToWorker>();
+    zgui::task::spawn_detached(Worker::new(frames).run_as_task(inbox));
     sender
 }
 
@@ -92,21 +105,38 @@ impl Worker {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn run(mut self, inbox: flume::Receiver<ToWorker>) {
         while let Ok(first) = inbox.recv() {
-            let mut reparse = self.apply(first);
-            // Everything already waiting joins this round, so a burst of keystrokes is one
-            // parse rather than one per key.
-            while let Ok(message) = inbox.try_recv() {
-                reparse |= self.apply(message);
-            }
-            if reparse {
-                self.parse();
-            }
-            if self.publish().is_err() {
+            if self.round(first, &inbox).is_err() {
                 return;
             }
         }
+    }
+
+    /// The same loop as a task, for a target with no second thread.
+    #[cfg(target_arch = "wasm32")]
+    async fn run_as_task(mut self, inbox: flume::Receiver<ToWorker>) {
+        while let Ok(first) = inbox.recv_async().await {
+            if self.round(first, &inbox).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Takes in `first` and everything waiting behind it, parses once and publishes. An error
+    /// means nobody listens any more.
+    fn round(&mut self, first: ToWorker, inbox: &flume::Receiver<ToWorker>) -> Result<(), ()> {
+        let mut reparse = self.apply(first);
+        // Everything already waiting joins this round, so a burst of keystrokes is one parse
+        // rather than one per key.
+        while let Ok(message) = inbox.try_recv() {
+            reparse |= self.apply(message);
+        }
+        if reparse {
+            self.parse();
+        }
+        self.publish().map_err(|_| ())
     }
 
     /// Takes one message in. Answers whether the tree has to be parsed again.
@@ -238,7 +268,7 @@ pub(crate) fn collect_spans(
     cursor.set_byte_range(start_byte..end_byte);
     let mut matches = cursor.matches(query, tree.root_node(), RopeProvider { rope });
     while let Some(matched) = matches.next() {
-        for capture in matched.captures {
+        for capture in matched.captures() {
             let node = capture.node;
             let from = node.start_position();
             let to = node.end_position();

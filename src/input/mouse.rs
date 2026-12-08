@@ -4,7 +4,7 @@
 //! clicks close together in time and place count up through three and wrap, and the count is
 //! what decides whether a press selects a point, a word, or a line.
 
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 /// How long after a click the next one still counts up.
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);

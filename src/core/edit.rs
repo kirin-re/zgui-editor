@@ -7,7 +7,7 @@
 //! before itself.
 
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 use ropey::Rope;
 

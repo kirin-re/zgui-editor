@@ -18,7 +18,7 @@ zgui-css = { git = "https://github.com/zortax/zgui" }
 # Lowering the computed style's font properties to the shaper's vocabulary.
 zgui-text-style = { git = "https://github.com/zortax/zgui" }
 ropey = "1.6"
-tree-sitter = "0.26"
+tree-sitter = "0.27"
 streaming-iterator = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
@@ -26,6 +26,9 @@ rustc-hash = "2"
 smallvec = "1"
 compact_str = "0.10"
 flume = { version = "0.12", default-features = false, features = ["async"] }
+# The clocks. The standard library's types on a native target, the page's clocks in a browser,
+# where the standard library's `now` panics.
+web-time = "1.1"
 serde = { version = "1", features = ["derive"], optional = true }
 
 tree-sitter-rust = { version = "0.24", optional = true }
