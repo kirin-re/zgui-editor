@@ -84,11 +84,11 @@ pub fn apply(
                 count
             };
             for _ in 0..steps {
-                let line_start = position::line_start(rope, position::line_of(rope, head));
-                if head == line_start {
+                let prev = position::prev_grapheme(rope, head);
+                if prev == head {
                     break;
                 }
-                head = position::prev_grapheme(rope, head);
+                head = prev;
             }
             goal = None;
         }
@@ -101,11 +101,11 @@ pub fn apply(
                 count
             };
             for _ in 0..steps {
-                let line_end = position::line_end(rope, position::line_of(rope, head));
-                if head >= line_end {
+                let next = position::next_grapheme(rope, head);
+                if next == head {
                     break;
                 }
-                head = position::next_grapheme(rope, head);
+                head = next;
             }
             goal = None;
         }
@@ -136,6 +136,13 @@ pub fn apply(
             head = first_non_blank(rope, line);
             goal = None;
         }
+        Motion::LineSmartStart => {
+            let line = position::line_of(rope, head);
+            let first = first_non_blank(rope, line);
+            let start = position::line_start(rope, line);
+            head = if head == first { start } else { first };
+            goal = None;
+        }
         Motion::LineEnd => {
             let line = position::line_of(rope, head);
             let target = line + count as usize - 1;
@@ -143,6 +150,21 @@ pub fn apply(
                 rope,
                 target.min(position::line_count(rope).saturating_sub(1)),
             );
+            goal = None;
+        }
+        Motion::LineSmartEnd => {
+            let line = position::line_of(rope, head);
+            let target = (line + count as usize - 1)
+                .min(position::line_count(rope).saturating_sub(1));
+            let end = position::line_end(rope, target);
+            let last = last_non_blank(rope, target);
+            head = if count == 1 && head == last {
+                end
+            } else if count == 1 {
+                last
+            } else {
+                end
+            };
             goal = None;
         }
         Motion::DocumentStart => {
@@ -180,6 +202,13 @@ pub fn first_non_blank(rope: &Rope, line: usize) -> usize {
         Some(offset) => start + offset,
         None => position::line_end(rope, line),
     }
+}
+
+/// The byte just past the last non-whitespace character of `line`, or its start when all blank.
+pub fn last_non_blank(rope: &Rope, line: usize) -> usize {
+    let start = position::line_start(rope, line);
+    let text = position::line_text(rope, line);
+    start + text.trim_end().len()
 }
 
 /// The byte range `motion` spans from `selection`, as an operator takes it.
@@ -260,12 +289,38 @@ mod tests {
     const NO_VIEW: MotionContext = MotionContext { viewport_lines: 0 };
 
     #[test]
-    fn left_and_right_stop_at_line_edges() {
+    fn left_and_right_cross_line_boundaries() {
         let rope = rope("ab\ncd");
-        let sel = apply(&rope, caret(1), Motion::Right, 5, false, NO_VIEW);
-        assert_eq!(sel.head, 2, "right stops before the break");
-        let sel = apply(&rope, caret(4), Motion::Left, 5, false, NO_VIEW);
-        assert_eq!(sel.head, 3, "left stops at the line start");
+        let sel = apply(&rope, caret(1), Motion::Right, 2, false, NO_VIEW);
+        assert_eq!(sel.head, 3, "right wraps onto the next line");
+        let sel = apply(&rope, caret(3), Motion::Left, 1, false, NO_VIEW);
+        assert_eq!(sel.head, 2, "left wraps onto the previous line end");
+        let sel = apply(&rope, caret(4), Motion::Left, 10, false, NO_VIEW);
+        assert_eq!(sel.head, 0, "left stops at document start");
+        let sel = apply(&rope, caret(1), Motion::Right, 10, false, NO_VIEW);
+        assert_eq!(sel.head, 5, "right stops at document end");
+    }
+
+    #[test]
+    fn smart_home_toggles_between_first_non_blank_and_line_start() {
+        let rope = rope("    code");
+        let first = apply(&rope, caret(8), Motion::LineSmartStart, 1, false, NO_VIEW);
+        assert_eq!(first.head, 4);
+        let start = apply(&rope, first, Motion::LineSmartStart, 1, false, NO_VIEW);
+        assert_eq!(start.head, 0);
+        let back = apply(&rope, start, Motion::LineSmartStart, 1, false, NO_VIEW);
+        assert_eq!(back.head, 4);
+    }
+
+    #[test]
+    fn smart_end_toggles_between_last_non_blank_and_line_end() {
+        let rope = rope("    code   ");
+        let last = apply(&rope, caret(0), Motion::LineSmartEnd, 1, false, NO_VIEW);
+        assert_eq!(last.head, 8);
+        let end = apply(&rope, last, Motion::LineSmartEnd, 1, false, NO_VIEW);
+        assert_eq!(end.head, 11);
+        let back = apply(&rope, end, Motion::LineSmartEnd, 1, false, NO_VIEW);
+        assert_eq!(back.head, 8);
     }
 
     #[test]

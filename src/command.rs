@@ -38,8 +38,12 @@ pub enum Motion {
     LineStart,
     /// To the first character on the line that is not whitespace.
     LineFirstNonBlank,
+    /// Toggles between the first non-whitespace character and column zero.
+    LineSmartStart,
     /// To the line's end.
     LineEnd,
+    /// Toggles between the last non-whitespace character and the line's end.
+    LineSmartEnd,
     /// To the first line.
     DocumentStart,
     /// To past the last character.
