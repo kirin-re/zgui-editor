@@ -5,7 +5,7 @@
 //! scroll container (whose offsets are `f32` device pixels) is not used. Everything here is
 //! arithmetic: the animation timer and the repaint belong to the view.
 
-use std::time::Instant;
+use std::time::Duration;
 
 /// Where the view sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -27,8 +27,11 @@ struct TouchMomentum {
     /// Smoothed gesture velocity while fingers are down, in device pixels per second.
     sample_vx: f64,
     sample_vy: f64,
+    /// Accumulated deltas from coalesced events arriving within `SAMPLE_COALESCED`.
+    pending_dx: f64,
+    pending_dy: f64,
     /// Timestamp of the last non-zero gesture sample.
-    last_sample: Option<Instant>,
+    last_sample: Option<Duration>,
     /// Whether `sample_vx`/`sample_vy` hold a measured sample.
     sampled: bool,
 }
@@ -110,44 +113,54 @@ impl ScrollState {
     pub fn reset_samples(&mut self) {
         self.momentum.sample_vx = 0.0;
         self.momentum.sample_vy = 0.0;
+        self.momentum.pending_dx = 0.0;
+        self.momentum.pending_dy = 0.0;
         self.momentum.last_sample = None;
         self.momentum.sampled = false;
     }
 
-    /// Records a touchpad pixel delta `(dx, dy)` in device pixels arriving at `now`.
-    pub fn record_gesture_delta(&mut self, dx: f64, dy: f64, now: Instant) {
+    /// Records a touchpad pixel delta `(dx, dy)` in device pixels arriving at `at`.
+    pub fn record_gesture_delta(&mut self, dx: f64, dy: f64, at: Duration) {
         // A lift or idle report carries no movement; averaging it in would halve the release speed.
         if dx.abs() < SAMPLE_NEGLIGIBLE && dy.abs() < SAMPLE_NEGLIGIBLE {
             return;
         }
-        let Some(last) = self.momentum.last_sample.replace(now) else {
+        let Some(last) = self.momentum.last_sample.replace(at) else {
             return;
         };
-        let gap = now.saturating_duration_since(last).as_secs_f64();
+        let gap = at.saturating_sub(last).as_secs_f64();
         if gap > SAMPLE_STALE {
             self.momentum.sample_vx = 0.0;
             self.momentum.sample_vy = 0.0;
+            self.momentum.pending_dx = 0.0;
+            self.momentum.pending_dy = 0.0;
             self.momentum.sampled = false;
             return;
         }
         if gap < SAMPLE_COALESCED {
+            self.momentum.pending_dx += dx;
+            self.momentum.pending_dy += dy;
             self.momentum.last_sample = Some(last);
             return;
         }
+        let total_dx = self.momentum.pending_dx + dx;
+        let total_dy = self.momentum.pending_dy + dy;
+        self.momentum.pending_dx = 0.0;
+        self.momentum.pending_dy = 0.0;
         let weight = if self.momentum.sampled { 0.5 } else { 0.0 };
         self.momentum.sampled = true;
-        self.momentum.sample_vx = weight * self.momentum.sample_vx + (1.0 - weight) * dx / gap;
-        self.momentum.sample_vy = weight * self.momentum.sample_vy + (1.0 - weight) * dy / gap;
+        self.momentum.sample_vx = weight * self.momentum.sample_vx + (1.0 - weight) * total_dx / gap;
+        self.momentum.sample_vy = weight * self.momentum.sample_vy + (1.0 - weight) * total_dy / gap;
     }
 
     /// Ends the current touchpad gesture and starts coasting if the release velocity is fresh.
     ///
     /// Returns `true` if a coast was started.
-    pub fn end_gesture(&mut self, now: Instant, coast: bool) -> bool {
+    pub fn end_gesture(&mut self, at: Duration, coast: bool) -> bool {
         let fresh = self
             .momentum
             .last_sample
-            .is_some_and(|last| now.saturating_duration_since(last).as_secs_f64() <= SAMPLE_STALE);
+            .is_some_and(|last| at.saturating_sub(last).as_secs_f64() <= SAMPLE_STALE);
         let vx = self.momentum.sample_vx;
         let vy = self.momentum.sample_vy;
         let sampled = self.momentum.sampled;
@@ -411,10 +424,8 @@ mod tests {
 
     #[test]
     fn touchpad_flick_coasts_and_stops() {
-        use std::time::Duration;
-
         let mut scroll = ScrollState::default();
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
         scroll.begin_gesture();
         scroll.record_gesture_delta(0.0, 20.0, t0);
         scroll.record_gesture_delta(0.0, 20.0, t0 + Duration::from_millis(16));
@@ -431,11 +442,21 @@ mod tests {
     }
 
     #[test]
-    fn resting_before_lift_does_not_coast() {
-        use std::time::Duration;
-
+    fn coalesced_deltas_accumulate_into_velocity() {
         let mut scroll = ScrollState::default();
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
+        scroll.begin_gesture();
+        scroll.record_gesture_delta(0.0, 10.0, t0);
+        scroll.record_gesture_delta(0.0, 10.0, t0 + Duration::from_micros(200));
+        scroll.record_gesture_delta(0.0, 10.0, t0 + Duration::from_millis(10));
+        assert!(scroll.end_gesture(t0 + Duration::from_millis(16), true));
+        assert!((scroll.momentum.velocity_y - 2000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn resting_before_lift_does_not_coast() {
+        let mut scroll = ScrollState::default();
+        let t0 = Duration::ZERO;
         scroll.begin_gesture();
         scroll.record_gesture_delta(0.0, 20.0, t0);
         scroll.record_gesture_delta(0.0, 20.0, t0 + Duration::from_millis(16));
@@ -445,10 +466,8 @@ mod tests {
 
     #[test]
     fn platform_momentum_disables_editor_coast() {
-        use std::time::Duration;
-
         let mut scroll = ScrollState::default();
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
         scroll.begin_gesture();
         scroll.record_gesture_delta(0.0, 20.0, t0);
         scroll.record_gesture_delta(0.0, 20.0, t0 + Duration::from_millis(16));
@@ -458,11 +477,9 @@ mod tests {
 
     #[test]
     fn fling_stops_at_document_edge() {
-        use std::time::Duration;
-
         let mut scroll = ScrollState::default();
         scroll.scroll_to(59.5, 100, 40.0);
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
         scroll.begin_gesture();
         scroll.record_gesture_delta(0.0, 40.0, t0);
         scroll.record_gesture_delta(0.0, 40.0, t0 + Duration::from_millis(16));

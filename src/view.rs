@@ -684,7 +684,7 @@ pub fn Editor(
         move |cx: &mut EventCx<'_, events::Wheel>| {
             use zgui::vocab::ScrollPhase;
 
-            let now = Instant::now();
+            let now = cx.timestamp.since_origin();
             let scroll_phase = (**cx).phase;
             let mut needs_glide = false;
             {
