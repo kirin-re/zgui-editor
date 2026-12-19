@@ -876,13 +876,6 @@ impl EditorShared {
             self.overlay.carets.iter().map(|caret| caret.line).collect()
         };
 
-        // The gutter's own background.
-        if let Some(color) = self.theme.gutter_bg
-            && gutter_w > 0.0
-        {
-            fill(painter, 0.0, 0.0, insets.left + gutter_w, height, color);
-        }
-
         // The band behind each caret's line, in the view being worked in.
         if let Some(color) = self.theme.current_line.filter(|_| self.active) {
             for line in &caret_lines {
@@ -971,49 +964,6 @@ impl EditorShared {
             }
         }
 
-        // The gutter's numbers, or the application's labels in their place.
-        if self.config.gutter != GutterMode::None {
-            let caret_line = caret_lines.first().copied().unwrap_or(0);
-            let number_right = insets.left + gutter_w - metrics.cell_advance;
-            let source = self.gutter_source.clone();
-            for line in visible.clone() {
-                let own = if line == caret_line {
-                    self.theme.gutter_current_fg
-                } else {
-                    self.theme.gutter_fg
-                };
-                let (label, color) = match (&source, self.config.gutter) {
-                    (Some(source), GutterMode::Custom { .. }) => match (source.label)(line) {
-                        Some(label) => {
-                            let color = label.paint.as_ref().map_or(own, |p| self.paint_color(p));
-                            (label.text, color)
-                        }
-                        None => continue,
-                    },
-                    _ => match gutter::label(self.config.gutter, line, caret_line) {
-                        Some(label) => (CompactString::from(label), own),
-                        None => continue,
-                    },
-                };
-                let Some(shaper) = self.shaper.as_mut() else {
-                    break;
-                };
-                let shaped = self.shaping.shape(shaper, &self.families, &label, &metrics);
-                let x = number_right - shaped.width;
-                let y = self.line_y(line) + metrics.baseline - metrics.ascent;
-                for run in shaped.runs.iter() {
-                    painter.glyphs(
-                        &run.as_run(PaintSlot(0)),
-                        Point::new(DevicePx(x), DevicePx(y)),
-                        color,
-                    );
-                }
-            }
-        }
-
-        // The marks beside the numbers.
-        self.paint_gutter_marks(painter, &visible);
-
         // The text, with the concealed characters left out and their marks drawn in place.
         let concealed = self.concealed(&visible);
         for line in visible.clone() {
@@ -1060,6 +1010,52 @@ impl EditorShared {
         {
             self.paint_carets(painter, &rope, &visible, text_x0);
         }
+
+        // The gutter is painted over the text layer so horizontally scrolled content cannot show
+        // behind the line numbers (`ScenePainter` has no clip-rect API).
+        if gutter_w > 0.0 {
+            let gutter_bg = self.theme.gutter_bg.unwrap_or(self.theme.bg);
+            fill(painter, 0.0, 0.0, insets.left + gutter_w, height, gutter_bg);
+        }
+        if self.config.gutter != GutterMode::None {
+            let caret_line = caret_lines.first().copied().unwrap_or(0);
+            let number_right = insets.left + gutter_w - metrics.cell_advance;
+            let source = self.gutter_source.clone();
+            for line in visible.clone() {
+                let own = if line == caret_line {
+                    self.theme.gutter_current_fg
+                } else {
+                    self.theme.gutter_fg
+                };
+                let (label, color) = match (&source, self.config.gutter) {
+                    (Some(source), GutterMode::Custom { .. }) => match (source.label)(line) {
+                        Some(label) => {
+                            let color = label.paint.as_ref().map_or(own, |p| self.paint_color(p));
+                            (label.text, color)
+                        }
+                        None => continue,
+                    },
+                    _ => match gutter::label(self.config.gutter, line, caret_line) {
+                        Some(label) => (CompactString::from(label), own),
+                        None => continue,
+                    },
+                };
+                let Some(shaper) = self.shaper.as_mut() else {
+                    break;
+                };
+                let shaped = self.shaping.shape(shaper, &self.families, &label, &metrics);
+                let x = number_right - shaped.width;
+                let y = self.line_y(line) + metrics.baseline - metrics.ascent;
+                for run in shaped.runs.iter() {
+                    painter.glyphs(
+                        &run.as_run(PaintSlot(0)),
+                        Point::new(DevicePx(x), DevicePx(y)),
+                        color,
+                    );
+                }
+            }
+        }
+        self.paint_gutter_marks(painter, &visible);
 
         // The scrollbars.
         let bar = self.scrollbar();
