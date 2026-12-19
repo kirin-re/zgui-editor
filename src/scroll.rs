@@ -5,6 +5,8 @@
 //! scroll container (whose offsets are `f32` device pixels) is not used. Everything here is
 //! arithmetic: the animation timer and the repaint belong to the view.
 
+use std::time::Instant;
+
 /// Where the view sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScrollPos {
@@ -14,6 +16,23 @@ pub struct ScrollPos {
     pub x_px: f64,
 }
 
+/// Velocity and sampling state for touchpad momentum scrolling.
+#[derive(Clone, Copy, Debug, Default)]
+struct TouchMomentum {
+    /// Running coast velocity, in device pixels per second.
+    velocity_x: f64,
+    velocity_y: f64,
+    /// Whether a fling is currently coasting.
+    coasting: bool,
+    /// Smoothed gesture velocity while fingers are down, in device pixels per second.
+    sample_vx: f64,
+    sample_vy: f64,
+    /// Timestamp of the last non-zero gesture sample.
+    last_sample: Option<Instant>,
+    /// Whether `sample_vx`/`sample_vy` hold a measured sample.
+    sampled: bool,
+}
+
 /// The scroll state the view drives: where it is, and where it is going.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScrollState {
@@ -21,6 +40,8 @@ pub struct ScrollState {
     pub pos: ScrollPos,
     /// The line the glide is heading for; equal to `pos.line` at rest.
     pub target_line: f64,
+    /// Touchpad gesture sampling and coasting state.
+    momentum: TouchMomentum,
 }
 
 /// How quickly the glide closes on its target: the time constant, in seconds.
@@ -32,6 +53,25 @@ const GLIDE_TAU: f64 = 0.075;
 /// How close to the target counts as arrived, in lines.
 const GLIDE_DONE: f64 = 0.002;
 
+/// How much of a fling's speed survives one second, matching `zgui-scroll`.
+const MOMENTUM_REMAINING_PER_SECOND: f64 = 0.002;
+
+/// Speed below which a fling stops, in device pixels per second, matching `zgui-scroll`.
+const MOMENTUM_STOP_SPEED: f64 = 1.0;
+
+/// Gap between gesture samples after which the previous velocity is stale, in seconds.
+const SAMPLE_STALE: f64 = 0.1;
+
+/// Gap shorter than this is treated as coalesced and skipped when measuring speed, in seconds.
+const SAMPLE_COALESCED: f64 = 0.001;
+
+/// Delta smaller than this is ignored when sampling gesture velocity, in device pixels.
+const SAMPLE_NEGLIGIBLE: f64 = 0.01;
+
+fn stopped(vx: f64, vy: f64) -> bool {
+    vx.abs() < MOMENTUM_STOP_SPEED && vy.abs() < MOMENTUM_STOP_SPEED
+}
+
 impl ScrollState {
     /// The greatest top line a document of `total` lines allows a view of `viewport` lines.
     pub fn max_top(total: usize, viewport: f64) -> f64 {
@@ -40,14 +80,85 @@ impl ScrollState {
 
     /// Aims the glide `lines` further, clamped to the document.
     pub fn scroll_by(&mut self, lines: f64, total: usize, viewport: f64) {
+        self.stop_coast();
         self.target_line = (self.target_line + lines).clamp(0.0, Self::max_top(total, viewport));
     }
 
     /// Moves the view immediately, target and all, as a trackpad's pixel deltas want.
     pub fn scroll_to(&mut self, line: f64, total: usize, viewport: f64) {
+        self.stop_coast();
         let line = line.clamp(0.0, Self::max_top(total, viewport));
         self.pos.line = line;
         self.target_line = line;
+    }
+
+    /// Stops any active momentum coast.
+    pub fn stop_coast(&mut self) {
+        self.momentum.coasting = false;
+        self.momentum.velocity_x = 0.0;
+        self.momentum.velocity_y = 0.0;
+    }
+
+    /// Begins a new touchpad gesture, cancelling any running coast and clearing prior samples.
+    pub fn begin_gesture(&mut self) {
+        self.stop_coast();
+        self.target_line = self.pos.line;
+        self.reset_samples();
+    }
+
+    /// Clears touchpad velocity samples without cancelling a coast.
+    pub fn reset_samples(&mut self) {
+        self.momentum.sample_vx = 0.0;
+        self.momentum.sample_vy = 0.0;
+        self.momentum.last_sample = None;
+        self.momentum.sampled = false;
+    }
+
+    /// Records a touchpad pixel delta `(dx, dy)` in device pixels arriving at `now`.
+    pub fn record_gesture_delta(&mut self, dx: f64, dy: f64, now: Instant) {
+        // A lift or idle report carries no movement; averaging it in would halve the release speed.
+        if dx.abs() < SAMPLE_NEGLIGIBLE && dy.abs() < SAMPLE_NEGLIGIBLE {
+            return;
+        }
+        let Some(last) = self.momentum.last_sample.replace(now) else {
+            return;
+        };
+        let gap = now.saturating_duration_since(last).as_secs_f64();
+        if gap > SAMPLE_STALE {
+            self.momentum.sample_vx = 0.0;
+            self.momentum.sample_vy = 0.0;
+            self.momentum.sampled = false;
+            return;
+        }
+        if gap < SAMPLE_COALESCED {
+            self.momentum.last_sample = Some(last);
+            return;
+        }
+        let weight = if self.momentum.sampled { 0.5 } else { 0.0 };
+        self.momentum.sampled = true;
+        self.momentum.sample_vx = weight * self.momentum.sample_vx + (1.0 - weight) * dx / gap;
+        self.momentum.sample_vy = weight * self.momentum.sample_vy + (1.0 - weight) * dy / gap;
+    }
+
+    /// Ends the current touchpad gesture and starts coasting if the release velocity is fresh.
+    ///
+    /// Returns `true` if a coast was started.
+    pub fn end_gesture(&mut self, now: Instant, coast: bool) -> bool {
+        let fresh = self
+            .momentum
+            .last_sample
+            .is_some_and(|last| now.saturating_duration_since(last).as_secs_f64() <= SAMPLE_STALE);
+        let vx = self.momentum.sample_vx;
+        let vy = self.momentum.sample_vy;
+        let sampled = self.momentum.sampled;
+        self.reset_samples();
+        if !coast || !sampled || !fresh || stopped(vx, vy) {
+            return false;
+        }
+        self.momentum.velocity_x = vx;
+        self.momentum.velocity_y = vy;
+        self.momentum.coasting = true;
+        true
     }
 
     /// One step of the glide after `dt` seconds. Answers whether the glide still runs.
@@ -62,9 +173,57 @@ impl ScrollState {
         true
     }
 
-    /// Whether the glide has somewhere left to go.
+    /// One frame step for either a wheel glide or a touchpad momentum coast.
+    ///
+    /// Returns `true` while either animation still needs another frame.
+    pub fn step_frame(
+        &mut self,
+        dt: f64,
+        total: usize,
+        viewport: f64,
+        line_height: f64,
+        max_x: f64,
+    ) -> bool {
+        if !self.momentum.coasting {
+            return self.step(dt);
+        }
+        let factor = MOMENTUM_REMAINING_PER_SECOND.powf(dt);
+        let travelled = if dt > 0.0 {
+            (1.0 - factor) / -MOMENTUM_REMAINING_PER_SECOND.ln()
+        } else {
+            0.0
+        };
+        let dy = self.momentum.velocity_y * travelled;
+        let dx = self.momentum.velocity_x * travelled;
+
+        let max_top = Self::max_top(total, viewport);
+        let prev_line = self.pos.line;
+        let next_line = (prev_line + dy / line_height.max(1.0)).clamp(0.0, max_top);
+        self.pos.line = next_line;
+        self.target_line = next_line;
+
+        let prev_x = self.pos.x_px;
+        let next_x = (prev_x + dx).clamp(0.0, max_x.max(0.0));
+        self.pos.x_px = next_x;
+
+        self.momentum.velocity_y *= factor;
+        self.momentum.velocity_x *= factor;
+        if (next_line - prev_line).abs() == 0.0 {
+            self.momentum.velocity_y = 0.0;
+        }
+        if (next_x - prev_x).abs() == 0.0 {
+            self.momentum.velocity_x = 0.0;
+        }
+        if stopped(self.momentum.velocity_x, self.momentum.velocity_y) {
+            self.stop_coast();
+            return false;
+        }
+        true
+    }
+
+    /// Whether the glide or a momentum coast has somewhere left to go.
     pub fn gliding(&self) -> bool {
-        (self.target_line - self.pos.line).abs() >= GLIDE_DONE
+        self.momentum.coasting || (self.target_line - self.pos.line).abs() >= GLIDE_DONE
     }
 
     /// Moves the view so line `line` is visible with `margin` lines around it, immediately.
@@ -248,5 +407,72 @@ mod tests {
         assert!(scroll.pos.x_px > 0.0);
         assert!(scroll.ensure_visible_x(0.0, 400.0, 16.0));
         assert_eq!(scroll.pos.x_px, 0.0);
+    }
+
+    #[test]
+    fn touchpad_flick_coasts_and_stops() {
+        use std::time::Duration;
+
+        let mut scroll = ScrollState::default();
+        let t0 = Instant::now();
+        scroll.begin_gesture();
+        scroll.record_gesture_delta(0.0, 20.0, t0);
+        scroll.record_gesture_delta(0.0, 20.0, t0 + Duration::from_millis(16));
+        assert!(scroll.end_gesture(t0 + Duration::from_millis(24), true));
+        assert!(scroll.gliding());
+
+        let mut steps = 0;
+        while scroll.step_frame(0.016, 1000, 40.0, 20.0, 0.0) {
+            steps += 1;
+            assert!(steps < 200, "the fling must settle");
+        }
+        assert!(scroll.pos.line > 5.0, "moved only {}", scroll.pos.line);
+        assert!(!scroll.gliding());
+    }
+
+    #[test]
+    fn resting_before_lift_does_not_coast() {
+        use std::time::Duration;
+
+        let mut scroll = ScrollState::default();
+        let t0 = Instant::now();
+        scroll.begin_gesture();
+        scroll.record_gesture_delta(0.0, 20.0, t0);
+        scroll.record_gesture_delta(0.0, 20.0, t0 + Duration::from_millis(16));
+        assert!(!scroll.end_gesture(t0 + Duration::from_millis(200), true));
+        assert!(!scroll.gliding());
+    }
+
+    #[test]
+    fn platform_momentum_disables_editor_coast() {
+        use std::time::Duration;
+
+        let mut scroll = ScrollState::default();
+        let t0 = Instant::now();
+        scroll.begin_gesture();
+        scroll.record_gesture_delta(0.0, 20.0, t0);
+        scroll.record_gesture_delta(0.0, 20.0, t0 + Duration::from_millis(16));
+        assert!(!scroll.end_gesture(t0 + Duration::from_millis(24), false));
+        assert!(!scroll.gliding());
+    }
+
+    #[test]
+    fn fling_stops_at_document_edge() {
+        use std::time::Duration;
+
+        let mut scroll = ScrollState::default();
+        scroll.scroll_to(59.5, 100, 40.0);
+        let t0 = Instant::now();
+        scroll.begin_gesture();
+        scroll.record_gesture_delta(0.0, 40.0, t0);
+        scroll.record_gesture_delta(0.0, 40.0, t0 + Duration::from_millis(16));
+        assert!(scroll.end_gesture(t0 + Duration::from_millis(24), true));
+
+        let mut steps = 0;
+        while scroll.step_frame(0.016, 100, 40.0, 20.0, 0.0) {
+            steps += 1;
+            assert!(steps < 5, "should stop immediately at bottom edge");
+        }
+        assert_eq!(scroll.pos.line, 60.0);
     }
 }

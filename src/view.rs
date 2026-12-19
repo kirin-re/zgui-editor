@@ -244,7 +244,15 @@ pub fn Editor(
         glide.last.set(Some(at));
         let running = {
             let mut shared = glide.shared.borrow_mut();
-            let running = shared.scroll.step(dt.max(0.001));
+            let total = shared.line_count();
+            let viewport = shared.viewport_lines();
+            let line_height = f64::from(shared.metrics.line_height);
+            let text_width = f64::from(shared.text_area_width());
+            let max_x = (f64::from(shared.horizontal_extent()) - text_width).max(0.0);
+            let running =
+                shared
+                    .scroll
+                    .step_frame(dt.max(0.001), total, viewport, line_height, max_x);
             glide.handle.update_signals(&mut shared);
             running
         };
@@ -674,9 +682,35 @@ pub fn Editor(
         let shared = Rc::clone(&shared);
         let handle = handle.clone();
         move |cx: &mut EventCx<'_, events::Wheel>| {
+            use zgui::vocab::ScrollPhase;
+
+            let now = Instant::now();
+            let scroll_phase = (**cx).phase;
             let mut needs_glide = false;
             {
                 let mut shared = shared.borrow_mut();
+                match scroll_phase {
+                    ScrollPhase::Started => {
+                        shared.scroll.begin_gesture();
+                    }
+                    ScrollPhase::Ended => {
+                        // macOS emits `ScrollPhase::Momentum` events of its own; libinput on
+                        // Linux (and winit elsewhere) sends nothing after lift.
+                        let coast = !cfg!(target_os = "macos");
+                        needs_glide = shared.scroll.end_gesture(now, coast);
+                        drop(shared);
+                        if needs_glide && let Some(start) = handle.ctx.start_glide.borrow().as_ref()
+                        {
+                            start();
+                        }
+                        return;
+                    }
+                    ScrollPhase::Momentum | ScrollPhase::Discrete => {
+                        shared.scroll.stop_coast();
+                        shared.scroll.reset_samples();
+                    }
+                    ScrollPhase::Moved | _ => {}
+                }
                 // Read on every turn, so `EditorHandle::set_smooth_scroll` takes effect at once.
                 let smooth = shared.config.smooth_scroll;
                 let lines_per = shared.config.scroll_lines;
@@ -711,6 +745,9 @@ pub fn Editor(
                         let dx = f64::from(delta.width.0) * scale;
                         let target = shared.scroll.pos.line + dy / line_height;
                         shared.scroll.scroll_to(target, total, viewport);
+                        if matches!(scroll_phase, ScrollPhase::Started | ScrollPhase::Moved) {
+                            shared.scroll.record_gesture_delta(dx, dy, now);
+                        }
                         if dx != 0.0 {
                             let text_width = f64::from(shared.text_area_width());
                             let max = (f64::from(shared.horizontal_extent()) - text_width).max(0.0);
