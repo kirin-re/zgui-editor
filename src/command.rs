@@ -153,6 +153,10 @@ pub enum Command {
     Backspace,
     /// Deletes the selection, or one grapheme forward from each caret.
     DeleteForward,
+    /// Deletes the selection, or back to the start of the previous word from each caret.
+    DeleteWordBackward,
+    /// Deletes the selection, or forward to the start of the next word from each caret.
+    DeleteWordForward,
     /// Deletes what is selected, leaving carets.
     DeleteSelection,
     /// Deletes from each selection through `motion` — vim's `d{motion}` and `dd`.

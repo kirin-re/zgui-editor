@@ -51,6 +51,17 @@ pub fn apply(
                 motion,
                 Motion::Down | Motion::PageDown | Motion::HalfPageDown
             );
+            // Leaving a selection vertically starts from the edge facing the direction of travel.
+            if !extend && !selection.is_caret() {
+                head = if down {
+                    selection.end()
+                } else {
+                    selection.start()
+                };
+                if head != selection.head {
+                    goal = None;
+                }
+            }
             let by = lines_per * count as usize;
             let line = position::line_of(rope, head);
             let column = goal
@@ -65,7 +76,14 @@ pub fn apply(
             head = position::byte_at_col(rope, target, column);
         }
         Motion::Left => {
-            for _ in 0..count {
+            // Collapsing a selection with Left lands on its start without stepping past it.
+            let steps = if !extend && !selection.is_caret() {
+                head = selection.start();
+                count - 1
+            } else {
+                count
+            };
+            for _ in 0..steps {
                 let line_start = position::line_start(rope, position::line_of(rope, head));
                 if head == line_start {
                     break;
@@ -75,7 +93,14 @@ pub fn apply(
             goal = None;
         }
         Motion::Right => {
-            for _ in 0..count {
+            // Collapsing a selection with Right lands on its end without stepping past it.
+            let steps = if !extend && !selection.is_caret() {
+                head = selection.end();
+                count - 1
+            } else {
+                count
+            };
+            for _ in 0..steps {
                 let line_end = position::line_end(rope, position::line_of(rope, head));
                 if head >= line_end {
                     break;
@@ -324,6 +349,38 @@ mod tests {
         assert_eq!(range, 4..8, "dd with count 1 takes the current line");
         let range = motion_range(&rope, caret(5), Motion::Down, 2, true, NO_VIEW);
         assert_eq!(range, 4..13, "2dd takes this line and the next");
+    }
+
+    #[test]
+    fn left_and_right_collapse_selections_to_the_facing_edge() {
+        let rope = rope("one\ntwo\nthree");
+        let all = Selection::new(0, rope.len_bytes());
+        let left = apply(&rope, all, Motion::Left, 1, false, NO_VIEW);
+        assert_eq!(left.anchor, 0);
+        assert_eq!(left.head, 0);
+
+        let backward = Selection::new(rope.len_bytes(), 0);
+        let right = apply(&rope, backward, Motion::Right, 1, false, NO_VIEW);
+        assert_eq!(right.anchor, rope.len_bytes());
+        assert_eq!(right.head, rope.len_bytes());
+
+        let inner = Selection::new(2, 6);
+        assert_eq!(apply(&rope, inner, Motion::Left, 1, false, NO_VIEW).head, 2);
+        assert_eq!(
+            apply(&rope, inner, Motion::Right, 1, false, NO_VIEW).head,
+            6
+        );
+    }
+
+    #[test]
+    fn up_and_down_leave_selections_from_the_facing_edge() {
+        let rope = rope("one\ntwo\nthree\nfour");
+        let all = Selection::new(0, rope.len_bytes());
+        assert_eq!(apply(&rope, all, Motion::Up, 1, false, NO_VIEW).head, 0);
+        assert_eq!(
+            apply(&rope, all, Motion::Down, 1, false, NO_VIEW).head,
+            rope.len_bytes()
+        );
     }
 
     #[test]

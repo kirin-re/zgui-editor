@@ -48,7 +48,13 @@ pub fn default_keymap(event: &KeyEvent, modifiers: Modifiers) -> Option<Command>
             });
         }
         match named {
+            NamedKey::Backspace if modifiers.control() => {
+                return Some(Command::DeleteWordBackward);
+            }
             NamedKey::Backspace => return Some(Command::Backspace),
+            NamedKey::Delete if modifiers.control() => {
+                return Some(Command::DeleteWordForward);
+            }
             NamedKey::Delete => return Some(Command::DeleteForward),
             NamedKey::Enter => return Some(Command::InsertNewline),
             NamedKey::Tab if modifiers.shift() => {

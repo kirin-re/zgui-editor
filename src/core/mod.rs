@@ -356,6 +356,38 @@ impl EditorState<'_> {
                     .collect();
                 self.edit(ranges, EditKind::Deletion, None)
             }
+            Command::DeleteWordBackward => {
+                let rope = self.doc.buffer.rope().clone();
+                let ranges = self
+                    .selections
+                    .iter()
+                    .map(|selection| {
+                        if selection.is_caret() {
+                            let from = words::prev_word_start(&rope, selection.head, false);
+                            (from..selection.head, String::new())
+                        } else {
+                            (selection.range(), String::new())
+                        }
+                    })
+                    .collect();
+                self.edit(ranges, EditKind::Deletion, None)
+            }
+            Command::DeleteWordForward => {
+                let rope = self.doc.buffer.rope().clone();
+                let ranges = self
+                    .selections
+                    .iter()
+                    .map(|selection| {
+                        if selection.is_caret() {
+                            let to = words::next_word_start(&rope, selection.head, false);
+                            (selection.head..to, String::new())
+                        } else {
+                            (selection.range(), String::new())
+                        }
+                    })
+                    .collect();
+                self.edit(ranges, EditKind::Deletion, None)
+            }
             Command::DeleteSelection => {
                 let ranges = self
                     .selections
